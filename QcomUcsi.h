@@ -243,10 +243,11 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     const uint8_t *mi = buffer + kUcsiOffMessageIn;
     u->cci = cci;
     if (!u->version) u->version = ucsi_get16(buffer + kUcsiOffVersion);
-    /* Check BUSY: poll briefly for transient PPM busy before escalating to CANCEL per UCSI 6.5.2. */
+    /* Check BUSY: during init/ready commands (non-PPM_RESET), issue CANCEL per UCSI 6.5.2.
+     * Keep polling across BUSY during Ready/PostEnableRead/IndRead so a single notify during busy is not lost. */
     if (cci & kUcsiCciBusy) {
         if (u->state == kUcsiPostEnableRead || u->state == kUcsiIndRead) {
-            u->state = kUcsiReady; u->polling = 0; u->busy_polls = 0; return 0;
+            u->polling = 1; u->busy_polls = 0; return 0;
         }
         if (u->state != kUcsiResetting && u->state != kUcsiFirstRead && u->state != kUcsiReady &&
             u->state != kUcsiCancelling && u->state != kUcsiAckCancel) {
@@ -257,7 +258,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             u->busy_polls = 0;
             return ucsi_busy_cancel(u, out);
         }
-        u->polling = u->state != kUcsiReady;
+        u->polling = 1;
         return 0;
     }
     u->busy_polls = 0;
@@ -396,11 +397,11 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         if (u->state == kUcsiIndRead && (cci & (kUcsiCciCommandComplete | kUcsiCciError))) {
             return ucsi_command(u, kUcsiAckStaleCc, out, kUcsiAckCommand);
         }
-        u->state = kUcsiReady; u->polling = 0;
+        u->state = kUcsiReady; u->polling = 0; u->polls = 0;
         return 0;
     case kUcsiAckStaleCc:
         if (cci & kUcsiCciAckComplete) {
-            u->state = kUcsiReady; u->polling = 0;
+            u->state = kUcsiReady; u->polling = 0; u->polls = 0;
             return 0;
         }
         break;
@@ -439,7 +440,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
                 return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
             }
             u->post_loops = 0;
-            u->state = kUcsiReady; u->polling = 0;
+            u->state = kUcsiReady; u->polling = 0; u->polls = 0;
             return 0;
         }
         break;
@@ -500,7 +501,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
                 return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
             }
             u->post_change_pending = 0; u->post_loops = 0;
-            u->state = kUcsiReady; u->polling = 0;
+            u->state = kUcsiReady; u->polling = 0; u->polls = 0;
             return 0;
         }
         break;
@@ -516,12 +517,14 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         }
         break;
     case kUcsiReady:
+        u->polls = 0;
         if (u->change_pending) {
             const uint8_t next_conn = u->pending_conn_change ? u->pending_conn_change : 1u;
             u->active_conn = next_conn;
             u->change_pending = 0; u->change_read = 1; u->post_loops = 0;
             return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
         }
+        u->polling = 0;
         return 0;
     case kUcsiSetDataHost:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
@@ -565,7 +568,7 @@ static inline uint32_t ucsi_receive(struct QcomUcsi *u, const uint8_t *data, uin
     u->buffer_bytes = bytes;
     return ucsi_advance(u, out, data + 12);
 }
-/* Every kUcsiPollMs while polling is set. Returns the bytes to send. */
+/* Every kUcsiPollMs while polling is set. Keep polling until a non-busy reply clears it or timeout fails. */
 static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     if (!u->polling) return 0;
     if (++u->polls > kUcsiPollsPerCommand) {
@@ -578,7 +581,6 @@ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
         }
         u->state = kUcsiFailed; u->polling = 0; return 0;
     }
-    u->polling = 0;
     return ucsi_read_request(out);
 }
 /* MiPPS authentication uses the host data role. SET_UOR leaves the power role

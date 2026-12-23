@@ -229,6 +229,27 @@ int main() {
         assert(p.log[p.log.size() - 3] == kUcsiAckChange);
         assert(p.log[p.log.size() - 2] == (0x12ull | (1ull << 16)));
         assert(p.log[p.log.size() - 1] == kUcsiAckCommand);
+        // Busy during async notify hides the rest of the CCI; keep polling so a single notify recovers on tick.
+        uint8_t in[QCOM_UCSI_MAX_MESSAGE];
+        p.cci = kUcsiCciBusy | (1u << 1);
+        const size_t beforeBusy = p.log.size();
+        ucsi_receive(&u, ind, 12, out);
+        uint32_t n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(!n && p.log.size() == beforeBusy && u.polling == 1 && u.state == kUcsiIndRead);
+        p.cci = 0; p.pending = 1u << 1;
+        p.status = (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerDfp << 29);
+        n = ucsi_tick(&u, out);
+        assert(n == 12 && u.polling == 1);
+        run(u, p, n, out);
+        assert(u.state == kUcsiReady && u.polling == 0 && u.polls == 0 && u.connected && u.partner == kUcsiPartnerDfp && p.pending == 0);
+        // Busy clearing with no connector change stops polling and resets polls.
+        p.cci = kUcsiCciBusy;
+        ucsi_receive(&u, ind, 12, out);
+        n = ucsi_receive(&u, in, p.readAnswer(in), out);
+        assert(!n && u.polling == 1);
+        p.cci = 0;
+        run(u, p, ucsi_tick(&u, out), out);
+        assert(u.state == kUcsiReady && u.polling == 0 && u.polls == 0);
     }
 
     // 2. BUSY during GET_CAPABILITY triggers UCSI 6.5.2 CANCEL -> ACK_CC -> failure cleanly.
@@ -257,7 +278,7 @@ int main() {
         assert(n == 0 && u.state == kUcsiFailed && p.log.empty());
     }
 
-    // 4. Polling timeout transitions cleanly to kUcsiFailed.
+    // 4. Polling timeout transitions cleanly to kUcsiFailed without external re-arming.
     {
         Ppm p;
         p.buffer = 48;
@@ -270,7 +291,7 @@ int main() {
         ucsi_receive(&u, in, p.readAnswer(in), out);
         assert(u.polling);
         for (unsigned i = 0; i < kUcsiPollsPerCommand + 2 && u.state != kUcsiFailed; ++i) {
-            u.polling = 1;
+            assert(u.polling == 1);
             ucsi_tick(&u, out);
         }
         assert(u.state == kUcsiFailed && !u.polling);

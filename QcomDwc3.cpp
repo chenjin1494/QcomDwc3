@@ -100,26 +100,40 @@ bool powerRails() {
         for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = dbw.va[i / 4]; memcpy(db + i, &w, 4);}
         const QcomRscLayout layout = qcom_rsc_layout(rsc.va[0]);
         AppsSmmuLock guard;
-        auto send = [&](uint32_t address, uint32_t value) {
+        if (!guard.ready()) ok = false;
+        auto tcsDone = [&](unsigned tcs) -> bool {
+            const uint32_t tcsBit = 1u << tcs;
+            if (rsc.va[(0xd00 + layout.irq_status) / 4] & tcsBit) return true;
+            const uint32_t base = layout.tcs_stride * tcs;
+            if (!(rsc.va[(0xd00 + base + layout.status) / 4] & 1u)) return false;
+            return (rsc.va[(0xd00 + base + layout.cmd_data + 4u) / 4] & (1u << 16)) != 0;
+        };
+        auto send = [&](uint32_t address, uint32_t value) -> bool {
+            if (!ok) return false;
             QcomRpmhWrite writes[16];
             const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
+            if (!n) {ok = false; return false;}
             for (unsigned i = 0; i < n; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;
-            IOSleep(2);
+            bool done = false;
+            for (unsigned i = 0; i < 100 && !done; ++i) {
+                done = tcsDone(kOwnedTcs);
+                if (!done) IOSleep(1);
+            }
+            if (!done) {ok = false; return false;}
             const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
             for (unsigned i = 0; i < m; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;
+            return true;
         };
         static const struct {const char *name; uint32_t mv;} rails[] = {
             {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};
         for (unsigned i = 0; i < sizeof rails / sizeof rails[0] && ok; ++i) {
             QcomRpmhResource res;
             if (qcom_cmd_db_find(db, kCmdDbSize, rails[i].name, &res)) {ok = false; break;}
-            send(res.address + 8, 7);
-            send(res.address, rails[i].mv);
-            send(res.address + 4, 1);
+            if (!send(res.address + 8, 7) || !send(res.address, rails[i].mv) || !send(res.address + 4, 1)) break;
             native_usb_stats[9] = native_usb_stats[9] | (1u << i);
         }
         QcomRpmhResource res;
-        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &res)) send(res.address, 3); else ok = false;
+        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &res)) (void)send(res.address, 3); else ok = false;
         // SN2 carries qnm_aggre1_noc: vote = ceil(ceil(kBps * width / buswidth) * 1000 / unit), buswidth 16, 2500 MB/s peak.
         if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res)) {
             uint32_t vote = 0x400;
@@ -128,8 +142,8 @@ bool powerRails() {
                 const uint64_t x = (((2500000ull * res.levels[2] + 15) / 16) * 1000 + unit - 1) / unit;
                 vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;
             }
-            send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote);
-            native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;
+            if (send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote))
+                native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;
         } else ok = false;
     }
     if (dbw.map) dbw.map->release();
@@ -1233,7 +1247,7 @@ void cableChanged() {
         return;
     }
     int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
-    if (gUcsi.status_valid && gUcsi.state != kUcsiFailed) {
+    if (gUcsi.status_valid && gUcsi.ready && gUcsi.state != kUcsiFailed) {
         role = kRoleNone;
         if (gUcsi.connected && gUcsi.usb) {
             if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;
@@ -1704,8 +1718,10 @@ extern "C" uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint
     return n;
 }
 extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {
+    const int before = gUcsi.state;
     const uint32_t n = ucsi_tick(&gUcsi, out);
     ucsiStats();
+    if (before != kUcsiFailed && gUcsi.state == kUcsiFailed) cableChanged();
     return n;
 }
 extern "C" bool qcom_ucsi_polling(void) {return gUcsi.polling != 0;}
